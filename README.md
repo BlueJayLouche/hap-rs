@@ -25,6 +25,7 @@ This workspace provides tools for encoding, decoding, and playing back HAP video
 - ✅ Formats: Hap1 (DXT1), Hap5 (DXT5), HapY (YCoCg-DXT5), HapA (BC4)
 - ✅ Snappy compression
 - ✅ CPU-based DXT compression via `texpresso`
+- ✅ An AAC sound track beside the video (`create_with_audio`)
 
 ### Decoding
 - ✅ Parse HAP frames from QuickTime .mov files
@@ -76,6 +77,25 @@ for i in 0..300 {
 }
 
 writer.finalize()?;
+```
+
+### With sound
+
+An AAC track can be written beside the video: packets straight from an AAC
+encoder (raw access units, no ADTS headers), with the encoder's
+AudioSpecificConfig. Its delay at the start is skipped by an edit list, so
+the sound starts with the picture.
+
+```rust
+use hap_qt::AudioConfig;
+
+let mut audio = AudioConfig::aac(48000, 2, audio_specific_config);
+audio.priming = 2112; // Apple's AAC encoder's delay, in frames
+let mut writer = QtHapWriter::create_with_audio("output.mov", config, audio)?;
+
+// Interleaved with the frames, in time order
+writer.write_frame(&hap_frame)?;
+writer.write_audio(&aac_packet)?;
 ```
 
 ### High-Level API

@@ -17,7 +17,7 @@ pub mod frame_encoder;
 pub mod writer;
 
 pub use frame_encoder::{HapFormat, HapFrameEncoder, CompressionMode, HapEncodeError, DxtQuality};
-pub use writer::{QtHapWriter, VideoConfig, QtWriterError};
+pub use writer::{AudioConfig, QtHapWriter, VideoConfig, QtWriterError};
 
 /// Errors that can occur during QuickTime parsing
 #[derive(Error, Debug)]
