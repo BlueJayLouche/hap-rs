@@ -62,6 +62,42 @@ impl VideoConfig {
     }
 }
 
+/// An AAC sound track to write beside the video (`QtHapWriter::create_with_audio`).
+///
+/// Packets are written as they come from an AAC encoder (raw access units,
+/// no ADTS headers), each one sample of the track.
+#[derive(Clone, Debug)]
+pub struct AudioConfig {
+    /// Samples per second, per channel (e.g. 48000)
+    pub sample_rate: u32,
+    /// Channel count
+    pub channels: u16,
+    /// PCM frames each packet decodes to: 1024 for AAC-LC
+    pub frames_per_packet: u32,
+    /// The decoder's setup bytes (the MPEG-4 AudioSpecificConfig), as the
+    /// encoder gives them
+    pub decoder_config: Vec<u8>,
+    /// Frames of encoder delay at the start, skipped by an edit list (2112
+    /// for Apple's AAC encoder); 0 for none
+    pub priming: u32,
+    /// Average bitrate in bits per second, for the decoder's description
+    pub average_bitrate: u32,
+}
+
+impl AudioConfig {
+    /// AAC-LC at `sample_rate` with `channels`, from its AudioSpecificConfig.
+    pub fn aac(sample_rate: u32, channels: u16, decoder_config: Vec<u8>) -> Self {
+        Self {
+            sample_rate,
+            channels,
+            frames_per_packet: 1024,
+            decoder_config,
+            priming: 0,
+            average_bitrate: 0,
+        }
+    }
+}
+
 /// Sample information for each frame
 #[derive(Debug, Clone)]
 struct SampleInfo {
@@ -92,6 +128,10 @@ pub struct QtHapWriter {
     finalized: bool,
     /// MDAT start position (for calculating offsets)
     mdat_data_start: u64,
+    /// The sound track, if any, and its packets
+    audio: Option<(AudioConfig, Vec<SampleInfo>)>,
+    /// QuickTime metadata to write: keys and UTF-8 values, in order
+    metadata: Vec<(String, String)>,
 }
 
 impl QtHapWriter {
@@ -139,7 +179,76 @@ impl QtHapWriter {
             mdat_position: mdat_data_start,
             finalized: false,
             mdat_data_start,
+            audio: None,
+            metadata: Vec::new(),
         })
+    }
+
+    /// Set a QuickTime metadata item, written with the movie: a key in the
+    /// `mdta` namespace (reverse-DNS by convention, e.g.
+    /// `com.example.clip`) and a UTF-8 value, as AVFoundation reads them
+    /// (`AVMetadataKeySpace.quickTimeMetadata`). Setting a key again
+    /// replaces its value.
+    pub fn set_metadata(&mut self, key: &str, value: &str) {
+        match self.metadata.iter_mut().find(|(k, _)| k == key) {
+            Some((_, v)) => *v = value.to_string(),
+            None => self.metadata.push((key.to_string(), value.to_string())),
+        }
+    }
+
+    /// Create a new HAP video file with an AAC sound track beside it.
+    ///
+    /// Write packets with `write_audio`, interleaved with `write_frame` in
+    /// any order (in time order keeps playback reading forward).
+    pub fn create_with_audio<P: AsRef<Path>>(
+        path: P,
+        config: VideoConfig,
+        audio: AudioConfig,
+    ) -> Result<Self, QtWriterError> {
+        if audio.sample_rate == 0
+            || audio.sample_rate > u16::MAX as u32
+            || audio.channels == 0
+            || audio.frames_per_packet == 0
+        {
+            return Err(QtWriterError::InvalidConfig(format!(
+                "audio: {} Hz, {} channels, {} frames a packet",
+                audio.sample_rate, audio.channels, audio.frames_per_packet
+            )));
+        }
+        let mut writer = Self::create(path, config)?;
+        writer.audio = Some((audio, Vec::new()));
+        Ok(writer)
+    }
+
+    /// Write one AAC packet (a raw access unit) of the sound track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer has no sound track, has been
+    /// finalized, or writing fails
+    pub fn write_audio(&mut self, packet: &[u8]) -> Result<(), QtWriterError> {
+        if self.finalized {
+            return Err(QtWriterError::AlreadyFinalized);
+        }
+        let offset = self.mdat_position;
+        let Some((config, packets)) = self.audio.as_mut() else {
+            return Err(QtWriterError::InvalidConfig(
+                "this writer has no sound track (create_with_audio)".into(),
+            ));
+        };
+        self.file.write_all(packet)?;
+        self.mdat_position += packet.len() as u64;
+        packets.push(SampleInfo {
+            size: packet.len() as u32,
+            offset,
+            duration: config.frames_per_packet,
+        });
+        Ok(())
+    }
+
+    /// The number of sound packets written
+    pub fn audio_packet_count(&self) -> u32 {
+        self.audio.as_ref().map_or(0, |(_, p)| p.len() as u32)
     }
 
     /// Write a HAP-encoded frame
@@ -302,6 +411,16 @@ impl QtHapWriter {
         // Write trak (track)
         self.write_trak(&mut moov_content)?;
 
+        // And the sound's, if there is one
+        if self.has_audio() {
+            self.write_audio_trak(&mut moov_content)?;
+        }
+
+        // And the metadata, if any
+        if !self.metadata.is_empty() {
+            self.write_meta(&mut moov_content)?;
+        }
+
         // Write moov atom header + content
         let moov_size = 8 + moov_content.len();
         self.file.write_u32::<BigEndian>(moov_size as u32)?;
@@ -325,9 +444,9 @@ impl QtHapWriter {
         content.write_u32::<BigEndian>(0)?;
         // Timescale (4 bytes)
         content.write_u32::<BigEndian>(self.config.timescale)?;
-        // Duration (4 bytes)
+        // Duration (4 bytes): the longer track's
         let total_duration = self.samples.iter().map(|s| s.duration as u64).sum::<u64>() as u32;
-        content.write_u32::<BigEndian>(total_duration)?;
+        content.write_u32::<BigEndian>(total_duration.max(self.audio_movie_duration()))?;
         // Preferred rate (4 bytes) - 1.0 (16.16 fixed point)
         content.write_u32::<BigEndian>(0x00010000)?;
         // Preferred volume (2 bytes) - 1.0 (8.8 fixed point)
@@ -356,7 +475,8 @@ impl QtHapWriter {
         // Current time (4 bytes) - 0
         content.write_u32::<BigEndian>(0)?;
         // Next track ID (4 bytes)
-        content.write_u32::<BigEndian>(self.track_id + 1)?;
+        let tracks = if self.has_audio() { 2 } else { 1 };
+        content.write_u32::<BigEndian>(self.track_id + tracks)?;
 
         // Write mvhd atom
         writer.write_u32::<BigEndian>(8 + content.len() as u32)?;
@@ -747,64 +867,284 @@ impl QtHapWriter {
 
     /// Write stsz atom (sample size)
     fn write_stsz(&self, writer: &mut dyn Write) -> io::Result<()> {
-        let mut content = Vec::new();
-
-        // Version (1 byte) - 0
-        content.write_u8(0)?;
-        // Flags (3 bytes)
-        content.write_all(&[0, 0, 0])?;
-        // Sample size (4 bytes) - 0 (variable size)
-        content.write_u32::<BigEndian>(0)?;
-        // Sample count (4 bytes)
-        content.write_u32::<BigEndian>(self.samples.len() as u32)?;
-
-        // Sample sizes
-        for sample in &self.samples {
-            content.write_u32::<BigEndian>(sample.size)?;
-        }
-
-        // Write stsz atom
-        writer.write_u32::<BigEndian>(8 + content.len() as u32)?;
-        writer.write_all(b"stsz")?;
-        writer.write_all(&content)?;
-
-        Ok(())
+        write_stsz_of(&self.samples, writer)
     }
 
     /// Write chunk offset atom — uses co64 (64-bit) if any offset exceeds 4 GB,
     /// otherwise uses stco (32-bit) for maximum compatibility.
     fn write_chunk_offsets(&self, writer: &mut dyn Write) -> io::Result<()> {
-        let needs_64bit = self
-            .samples
-            .iter()
-            .any(|s| s.offset > u32::MAX as u64);
+        write_chunk_offsets_of(&self.samples, writer)
+    }
+}
 
-        let mut content = Vec::new();
+/// Write stsz atom (sample size) for `samples`
+fn write_stsz_of(samples: &[SampleInfo], writer: &mut dyn Write) -> io::Result<()> {
+    let mut content = Vec::new();
 
-        // Version (1 byte) + Flags (3 bytes)
-        content.write_u8(0)?;
-        content.write_all(&[0, 0, 0])?;
-        // Entry count
-        content.write_u32::<BigEndian>(self.samples.len() as u32)?;
+    // Version (1 byte) - 0
+    content.write_u8(0)?;
+    // Flags (3 bytes)
+    content.write_all(&[0, 0, 0])?;
+    // Sample size (4 bytes) - 0 (variable size)
+    content.write_u32::<BigEndian>(0)?;
+    // Sample count (4 bytes)
+    content.write_u32::<BigEndian>(samples.len() as u32)?;
 
-        if needs_64bit {
-            for sample in &self.samples {
-                content.write_u64::<BigEndian>(sample.offset)?;
-            }
-            // co64 atom header
-            writer.write_u32::<BigEndian>(8 + content.len() as u32)?;
-            writer.write_all(b"co64")?;
-        } else {
-            for sample in &self.samples {
-                content.write_u32::<BigEndian>(sample.offset as u32)?;
-            }
-            // stco atom header
-            writer.write_u32::<BigEndian>(8 + content.len() as u32)?;
-            writer.write_all(b"stco")?;
+    // Sample sizes
+    for sample in samples {
+        content.write_u32::<BigEndian>(sample.size)?;
+    }
+
+    atom(writer, b"stsz", &content)
+}
+
+/// Write chunk offset atom for `samples`, one chunk each — co64 (64-bit) if
+/// any offset exceeds 4 GB, otherwise stco (32-bit) for maximum compatibility.
+fn write_chunk_offsets_of(samples: &[SampleInfo], writer: &mut dyn Write) -> io::Result<()> {
+    let needs_64bit = samples.iter().any(|s| s.offset > u32::MAX as u64);
+
+    let mut content = Vec::new();
+
+    // Version (1 byte) + Flags (3 bytes)
+    content.write_u8(0)?;
+    content.write_all(&[0, 0, 0])?;
+    // Entry count
+    content.write_u32::<BigEndian>(samples.len() as u32)?;
+
+    if needs_64bit {
+        for sample in samples {
+            content.write_u64::<BigEndian>(sample.offset)?;
+        }
+        atom(writer, b"co64", &content)
+    } else {
+        for sample in samples {
+            content.write_u32::<BigEndian>(sample.offset as u32)?;
+        }
+        atom(writer, b"stco", &content)
+    }
+}
+
+/// Write an atom: its size, its type, then `content`
+fn atom(writer: &mut dyn Write, kind: &[u8; 4], content: &[u8]) -> io::Result<()> {
+    writer.write_u32::<BigEndian>(8 + content.len() as u32)?;
+    writer.write_all(kind)?;
+    writer.write_all(content)
+}
+
+/// An MPEG-4 descriptor: its tag, its length (in the four-byte form Apple's
+/// writers use), then `body`
+fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
+    let n = body.len() as u32;
+    let mut d = vec![
+        tag,
+        0x80 | ((n >> 21) & 0x7F) as u8,
+        0x80 | ((n >> 14) & 0x7F) as u8,
+        0x80 | ((n >> 7) & 0x7F) as u8,
+        (n & 0x7F) as u8,
+    ];
+    d.extend_from_slice(body);
+    d
+}
+
+/// The movie's metadata
+impl QtHapWriter {
+    /// Write the meta atom as AVFoundation writes it: an `mdta` handler, the
+    /// `keys`, and an `ilst` of UTF-8 `data`, one item per key (by its
+    /// 1-based place in `keys`)
+    fn write_meta(&self, writer: &mut dyn Write) -> io::Result<()> {
+        let mut meta = Vec::new();
+
+        let mut hdlr = Vec::new();
+        hdlr.write_u32::<BigEndian>(0)?; // version, flags
+        hdlr.write_u32::<BigEndian>(0)?; // predefined
+        hdlr.write_all(b"mdta")?;
+        hdlr.write_all(&[0; 12])?; // reserved
+        hdlr.write_all(&[0, 0])?; // name
+        atom(&mut meta, b"hdlr", &hdlr)?;
+
+        let mut keys = Vec::new();
+        keys.write_u32::<BigEndian>(0)?; // version, flags
+        keys.write_u32::<BigEndian>(self.metadata.len() as u32)?;
+        for (key, _) in &self.metadata {
+            atom(&mut keys, b"mdta", key.as_bytes())?;
+        }
+        atom(&mut meta, b"keys", &keys)?;
+
+        let mut ilst = Vec::new();
+        for (i, (_, value)) in self.metadata.iter().enumerate() {
+            let mut data = Vec::new();
+            data.write_u32::<BigEndian>(1)?; // type: UTF-8
+            data.write_u32::<BigEndian>(0)?; // locale
+            data.write_all(value.as_bytes())?;
+            let mut item = Vec::new();
+            atom(&mut item, b"data", &data)?;
+            atom(&mut ilst, &(i as u32 + 1).to_be_bytes(), &item)?;
+        }
+        atom(&mut meta, b"ilst", &ilst)?;
+
+        atom(writer, b"meta", &meta)
+    }
+}
+
+/// The sound track's atoms
+impl QtHapWriter {
+    /// Whether there is a sound track with something in it
+    fn has_audio(&self) -> bool {
+        self.audio.as_ref().is_some_and(|(_, p)| !p.is_empty())
+    }
+
+    /// The sound's length in the movie's timescale: its frames, less the
+    /// encoder delay skipped
+    fn audio_movie_duration(&self) -> u32 {
+        let Some((config, packets)) = &self.audio else {
+            return 0;
+        };
+        let frames = (packets.len() as u64 * config.frames_per_packet as u64)
+            .saturating_sub(config.priming as u64);
+        (frames * self.config.timescale as u64 / config.sample_rate as u64) as u32
+    }
+
+    /// Write the sound's trak atom
+    fn write_audio_trak(&self, writer: &mut dyn Write) -> io::Result<()> {
+        let Some((config, packets)) = &self.audio else {
+            return Ok(());
+        };
+        let mut trak = Vec::new();
+
+        // tkhd: enabled, in movie and preview; full volume
+        let mut tkhd = Vec::new();
+        tkhd.write_u8(0)?;
+        tkhd.write_all(&[0, 0, 0x0F])?;
+        tkhd.write_u32::<BigEndian>(0)?; // creation time
+        tkhd.write_u32::<BigEndian>(0)?; // modification time
+        tkhd.write_u32::<BigEndian>(self.track_id + 1)?;
+        tkhd.write_u32::<BigEndian>(0)?; // reserved
+        tkhd.write_u32::<BigEndian>(self.audio_movie_duration())?;
+        tkhd.write_u64::<BigEndian>(0)?; // reserved
+        tkhd.write_u16::<BigEndian>(0)?; // layer
+        tkhd.write_u16::<BigEndian>(0)?; // alternate group
+        tkhd.write_u16::<BigEndian>(0x0100)?; // volume 1.0
+        tkhd.write_u16::<BigEndian>(0)?; // reserved
+        for val in [0x00010000u32, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000] {
+            tkhd.write_u32::<BigEndian>(val)?;
+        }
+        tkhd.write_u32::<BigEndian>(0)?; // width
+        tkhd.write_u32::<BigEndian>(0)?; // height
+        atom(&mut trak, b"tkhd", &tkhd)?;
+
+        // edts: the encoder's delay skipped, so the sound starts with the picture
+        if config.priming > 0 {
+            let mut elst = Vec::new();
+            elst.write_u32::<BigEndian>(0)?; // version, flags
+            elst.write_u32::<BigEndian>(1)?; // entry count
+            elst.write_u32::<BigEndian>(self.audio_movie_duration())?; // segment duration (movie timescale)
+            elst.write_i32::<BigEndian>(config.priming as i32)?; // media time (media timescale)
+            elst.write_u32::<BigEndian>(0x00010000)?; // rate 1.0
+            let mut edts = Vec::new();
+            atom(&mut edts, b"elst", &elst)?;
+            atom(&mut trak, b"edts", &edts)?;
         }
 
-        writer.write_all(&content)?;
-        Ok(())
+        // mdia: mdhd, hdlr, minf
+        let mut mdia = Vec::new();
+        let media_duration = packets.len() as u64 * config.frames_per_packet as u64;
+        let mut mdhd = Vec::new();
+        mdhd.write_u32::<BigEndian>(0)?; // version, flags
+        mdhd.write_u32::<BigEndian>(0)?; // creation time
+        mdhd.write_u32::<BigEndian>(0)?; // modification time
+        mdhd.write_u32::<BigEndian>(config.sample_rate)?; // timescale
+        mdhd.write_u32::<BigEndian>(media_duration as u32)?;
+        mdhd.write_u16::<BigEndian>(0)?; // language
+        mdhd.write_u16::<BigEndian>(0)?; // quality
+        atom(&mut mdia, b"mdhd", &mdhd)?;
+
+        let mut hdlr = Vec::new();
+        hdlr.write_u32::<BigEndian>(0)?; // version, flags
+        hdlr.write_all(b"mhlr")?; // component type: a media handler (QuickTime)
+        hdlr.write_all(b"soun")?;
+        hdlr.write_all(&[0; 12])?; // reserved
+        hdlr.write_u8(0)?; // component name
+        atom(&mut mdia, b"hdlr", &hdlr)?;
+
+        let mut minf = Vec::new();
+        let mut smhd = Vec::new();
+        smhd.write_u32::<BigEndian>(0)?; // version, flags
+        smhd.write_i16::<BigEndian>(0)?; // balance
+        smhd.write_u16::<BigEndian>(0)?; // reserved
+        atom(&mut minf, b"smhd", &smhd)?;
+        self.write_dinf(&mut minf)?;
+
+        // stbl: one packet a sample, one sample a chunk
+        let mut stbl = Vec::new();
+        Self::write_audio_stsd(config, &mut stbl)?;
+        let mut stts = Vec::new();
+        stts.write_u32::<BigEndian>(0)?; // version, flags
+        stts.write_u32::<BigEndian>(1)?; // entry count
+        stts.write_u32::<BigEndian>(packets.len() as u32)?;
+        stts.write_u32::<BigEndian>(config.frames_per_packet)?;
+        atom(&mut stbl, b"stts", &stts)?;
+        let mut stsc = Vec::new();
+        stsc.write_u32::<BigEndian>(0)?; // version, flags
+        stsc.write_u32::<BigEndian>(1)?; // entry count
+        stsc.write_u32::<BigEndian>(1)?; // first chunk
+        stsc.write_u32::<BigEndian>(1)?; // samples per chunk
+        stsc.write_u32::<BigEndian>(1)?; // sample description index
+        atom(&mut stbl, b"stsc", &stsc)?;
+        write_stsz_of(packets, &mut stbl)?;
+        write_chunk_offsets_of(packets, &mut stbl)?;
+        atom(&mut minf, b"stbl", &stbl)?;
+
+        atom(&mut mdia, b"minf", &minf)?;
+        atom(&mut trak, b"mdia", &mdia)?;
+        atom(writer, b"trak", &trak)
+    }
+
+    /// Write the sound's stsd atom: one mp4a entry, with its esds
+    fn write_audio_stsd(config: &AudioConfig, writer: &mut dyn Write) -> io::Result<()> {
+        // esds: ES_Descriptor(DecoderConfigDescriptor(DecoderSpecificInfo), SLConfigDescriptor)
+        let mut decoder = vec![
+            0x40, // object type: MPEG-4 audio
+            0x15, // stream type: audio (0x05 << 2), reserved bit set
+            0, 0, 0, // buffer size
+        ];
+        decoder.write_u32::<BigEndian>(config.average_bitrate)?; // max bitrate
+        decoder.write_u32::<BigEndian>(config.average_bitrate)?; // average bitrate
+        decoder.extend(descriptor(0x05, &config.decoder_config));
+        let mut es = vec![0, 0, 0]; // ES_ID, flags
+        es.extend(descriptor(0x04, &decoder));
+        es.extend(descriptor(0x06, &[0x02]));
+        let mut esds = vec![0, 0, 0, 0]; // version, flags
+        esds.extend(descriptor(0x03, &es));
+
+        // QuickTime's sound sample description, version 1, as Apple's and
+        // FFmpeg's .mov writers make it: the esds inside a wave atom
+        let mut entry = Vec::new();
+        entry.write_all(&[0; 6])?; // reserved
+        entry.write_u16::<BigEndian>(1)?; // data reference index
+        entry.write_u16::<BigEndian>(1)?; // version
+        entry.write_u16::<BigEndian>(0)?; // revision
+        entry.write_u32::<BigEndian>(0)?; // vendor
+        entry.write_u16::<BigEndian>(config.channels)?;
+        entry.write_u16::<BigEndian>(16)?; // sample size
+        entry.write_i16::<BigEndian>(-2)?; // compression id: compressed, variable
+        entry.write_u16::<BigEndian>(0)?; // packet size
+        entry.write_u32::<BigEndian>(config.sample_rate << 16)?; // sample rate (16.16)
+        entry.write_u32::<BigEndian>(config.frames_per_packet)?; // samples per packet
+        entry.write_u32::<BigEndian>(0)?; // bytes per packet (variable)
+        entry.write_u32::<BigEndian>(0)?; // bytes per frame (variable)
+        entry.write_u32::<BigEndian>(2)?; // bytes per sample
+        let mut wave = Vec::new();
+        atom(&mut wave, b"frma", b"mp4a")?;
+        atom(&mut wave, b"mp4a", &[0; 4])?;
+        atom(&mut wave, b"esds", &esds)?;
+        wave.write_all(&[0, 0, 0, 8, 0, 0, 0, 0])?; // terminator atom
+        atom(&mut entry, b"wave", &wave)?;
+
+        let mut stsd = Vec::new();
+        stsd.write_u32::<BigEndian>(0)?; // version, flags
+        stsd.write_u32::<BigEndian>(1)?; // entry count
+        atom(&mut stsd, b"mp4a", &entry)?;
+        atom(writer, b"stsd", &stsd)
     }
 }
 
@@ -866,6 +1206,94 @@ mod tests {
         assert!(moov_pos > 0);
 
         // Cleanup
+        let _ = std::fs::remove_file(&output_path);
+    }
+
+    #[test]
+    fn test_write_hap_file_with_audio() {
+        let output_path = std::env::temp_dir().join("test_hap_writer_audio.mov");
+        // AAC-LC, 48 kHz, stereo
+        let asc = vec![0x11, 0x90];
+        {
+            let config = VideoConfig::new(64, 64, 30.0, HapFormat::Hap1);
+            let mut audio = AudioConfig::aac(48000, 2, asc.clone());
+            audio.priming = 2112;
+            let mut writer = QtHapWriter::create_with_audio(&output_path, config, audio).unwrap();
+            for i in 0..5u8 {
+                writer.write_frame(&[0xAB, 0, 0, 0, i]).unwrap();
+                writer.write_audio(&[0x21, i, 0x7F]).unwrap();
+                writer.write_audio(&[0x21, i, 0x7E, 0x00]).unwrap();
+            }
+            assert_eq!((writer.frame_count(), writer.audio_packet_count()), (5, 10));
+            writer.finalize().unwrap();
+        }
+
+        let mut data = Vec::new();
+        File::open(&output_path)
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        let count = |what: &[u8]| data.windows(what.len()).filter(|w| *w == what).count();
+        // Two tracks: the video's and the sound's, which skips the encoder's delay
+        assert_eq!(count(b"trak"), 2);
+        assert_eq!(count(b"soun"), 1);
+        assert_eq!(count(b"elst"), 1);
+        // QuickTime's sound description: mp4a, its esds in a wave atom,
+        // carrying the decoder's setup
+        assert_eq!(count(b"wave"), 1);
+        let esds = data.windows(4).position(|w| w == b"esds").unwrap();
+        assert!(data[esds..esds + 64]
+            .windows(asc.len())
+            .any(|w| w == asc.as_slice()));
+
+        // The reader still finds the video, and only it
+        let reader = crate::QtHapReader::open(&output_path).unwrap();
+        assert_eq!((reader.resolution(), reader.frame_count()), ((64, 64), 5));
+
+        // No sound track: writing sound is refused
+        let plain = std::env::temp_dir().join("test_hap_writer_no_audio.mov");
+        let mut writer =
+            QtHapWriter::create(&plain, VideoConfig::new(64, 64, 30.0, HapFormat::Hap1)).unwrap();
+        assert!(matches!(
+            writer.write_audio(&[1, 2, 3]),
+            Err(QtWriterError::InvalidConfig(_))
+        ));
+        writer.write_frame(&[0xAB; 8]).unwrap();
+        writer.finalize().unwrap();
+
+        let _ = std::fs::remove_file(&output_path);
+        let _ = std::fs::remove_file(&plain);
+    }
+
+    #[test]
+    fn test_metadata_reads_back() {
+        let output_path = std::env::temp_dir().join("test_hap_writer_metadata.mov");
+        {
+            let config = VideoConfig::new(64, 64, 30.0, HapFormat::Hap1);
+            let mut writer = QtHapWriter::create(&output_path, config).unwrap();
+            writer.set_metadata("com.example.clip", r#"{"in":1.5,"out":9.25}"#);
+            writer.set_metadata("com.example.source", "film.mov");
+            writer.set_metadata("com.example.clip", r#"{"in":2.0,"out":9.25}"#);
+            writer.write_frame(&[0xAB; 8]).unwrap();
+            writer.finalize().unwrap();
+        }
+        let reader = crate::QtHapReader::open(&output_path).unwrap();
+        assert_eq!(
+            reader.metadata(),
+            &[
+                (
+                    "com.example.clip".to_string(),
+                    r#"{"in":2.0,"out":9.25}"#.to_string()
+                ),
+                ("com.example.source".to_string(), "film.mov".to_string()),
+            ]
+        );
+        assert_eq!(
+            reader.metadata_value("com.example.source"),
+            Some("film.mov")
+        );
+        assert_eq!(reader.metadata_value("com.example.none"), None);
+        assert_eq!(reader.frame_count(), 1);
         let _ = std::fs::remove_file(&output_path);
     }
 

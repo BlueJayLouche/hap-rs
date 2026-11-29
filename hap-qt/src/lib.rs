@@ -17,7 +17,7 @@ pub mod frame_encoder;
 pub mod writer;
 
 pub use frame_encoder::{HapFormat, HapFrameEncoder, CompressionMode, HapEncodeError, DxtQuality};
-pub use writer::{QtHapWriter, VideoConfig, QtWriterError};
+pub use writer::{AudioConfig, QtHapWriter, VideoConfig, QtWriterError};
 
 /// Errors that can occur during QuickTime parsing
 #[derive(Error, Debug)]
@@ -50,6 +50,8 @@ pub struct QtReader {
     duration: f64,
     /// Frame rate
     fps: f32,
+    /// The movie's QuickTime metadata: its keys and UTF-8 values, in order
+    metadata: Vec<(String, String)>,
 }
 
 /// Video track information
@@ -118,7 +120,7 @@ impl QtReader {
         let mut file = File::open(path)?;
         
         // Parse the file structure
-        let track = Self::parse_movie(&mut file, accepts)?;
+        let (track, metadata) = Self::parse_movie(&mut file, accepts)?;
         
         // Calculate duration and fps
         let duration = track.duration as f64 / track.timescale as f64;
@@ -133,7 +135,22 @@ impl QtReader {
             track,
             duration,
             fps,
+            metadata,
         })
+    }
+
+    /// The movie's QuickTime metadata (the `mdta` keys and their UTF-8
+    /// values, as `QtHapWriter::set_metadata` writes them), in order
+    pub fn metadata(&self) -> &[(String, String)] {
+        &self.metadata
+    }
+
+    /// The value of metadata key `key`, if the movie has it
+    pub fn metadata_value(&self, key: &str) -> Option<&str> {
+        self.metadata
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
     
     /// Get video dimensions
@@ -250,7 +267,10 @@ impl QtReader {
     }
     
     /// Parse the movie structure
-    fn parse_movie(file: &mut File, accepts: &[&str]) -> Result<VideoTrack, QtError> {
+    fn parse_movie(
+        file: &mut File,
+        accepts: &[&str],
+    ) -> Result<(VideoTrack, Vec<(String, String)>), QtError> {
         let file_size = file.metadata()?.len();
         
         // Parse top-level atoms
@@ -295,8 +315,55 @@ impl QtReader {
         let moov_data = moov_data.ok_or_else(|| QtError::InvalidFile("No moov atom found".to_string()))?;
         let mdat_offset = mdat_offset.ok_or_else(|| QtError::InvalidFile("No mdat atom found".to_string()))?;
         
-        // Parse moov to find video track
-        Self::parse_moov(&moov_data, mdat_offset, accepts)
+        // Parse moov to find video track, and its metadata
+        let track = Self::parse_moov(&moov_data, mdat_offset, accepts)?;
+        Ok((track, Self::parse_metadata(&moov_data)))
+    }
+
+    /// The moov's QuickTime metadata: its `meta` atom's `keys` (in the
+    /// `mdta` namespace) and their `ilst` values, where they are UTF-8.
+    /// Anything else, or a malformed atom, is skipped.
+    fn parse_metadata(moov: &[u8]) -> Vec<(String, String)> {
+        let Some(meta) = children(moov)
+            .find(|(kind, _)| kind == b"meta")
+            .map(|(_, body)| body)
+        else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for (kind, body) in children(meta) {
+            match &kind {
+                b"keys" if body.len() >= 8 => {
+                    keys = children(&body[8..])
+                        .map(|(namespace, key)| {
+                            (namespace == *b"mdta")
+                                .then(|| String::from_utf8_lossy(key).into_owned())
+                        })
+                        .collect();
+                }
+                b"ilst" => {
+                    for (index, item) in children(body) {
+                        let index = u32::from_be_bytes(index) as usize;
+                        // data: type (1, UTF-8), locale, then the value
+                        let data = children(item).find(|(k, d)| k == b"data" && d.len() >= 8);
+                        if let Some((_, data)) = data {
+                            if u32::from_be_bytes([data[0], data[1], data[2], data[3]]) == 1 {
+                                values.push((
+                                    index,
+                                    String::from_utf8_lossy(&data[8..]).into_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        values
+            .into_iter()
+            .filter_map(|(index, value)| Some((keys.get(index.checked_sub(1)?)?.clone()?, value)))
+            .collect()
     }
     
     /// Parse moov atom
@@ -824,6 +891,23 @@ struct SampleTableInfo {
     chunk_offsets: Vec<u64>,
     sample_to_chunk: Vec<SampleToChunkEntry>,
     sample_deltas: Vec<u32>,
+}
+
+/// The atoms directly in `data`: each one's type and body. Stops at the
+/// first that does not fit.
+fn children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        let header = data.get(pos..pos + 8)?;
+        let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        if size < 8 || pos + size > data.len() {
+            return None;
+        }
+        let kind = [header[4], header[5], header[6], header[7]];
+        let body = &data[pos + 8..pos + size];
+        pos += size;
+        Some((kind, body))
+    })
 }
 
 #[cfg(test)]
