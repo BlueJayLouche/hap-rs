@@ -258,6 +258,9 @@ struct PlayerState {
     state: PlaybackState,
     /// Loop mode
     loop_mode: LoopMode,
+    /// The frame `LoopMode::Loop` wraps back to (and, playing backwards,
+    /// from): 0 for the whole clip.
+    loop_start: u32,
     /// Frame cache (keeps recent frames)
     frame_cache: VecDeque<(u32, Arc<HapTexture>)>,
     /// Decoded but not yet uploaded, in frame order. The decoder thread fills
@@ -296,6 +299,7 @@ impl PlayerState {
             speed: 1.0,
             state: PlaybackState::Stopped,
             loop_mode: LoopMode::None,
+            loop_start: 0,
             frame_cache: VecDeque::new(),
             decoded: VecDeque::new(),
             max_cache_size: 8,
@@ -334,19 +338,27 @@ impl DecodeCounter {
 /// the playhead *will be*, not simply the next frames. At a stride of 1.67 (a
 /// 30 Hz caller on a 50 fps clip) that is 0, 1, 3, 5, not 0, 1, 2, 3 — the
 /// frames between are never shown, so decoding them is waste. Looping playback
-/// wraps; otherwise the ends clamp.
+/// wraps, between `loop_start` and the end; otherwise the ends clamp.
 fn predicted_frames(
     pos: f32,
     stride: f32,
     forward: bool,
     wraps: bool,
     frame_count: u32,
+    loop_start: u32,
 ) -> impl Iterator<Item = u32> {
     let n = i64::from(frame_count.max(1));
+    let start = i64::from(loop_start).min(n - 1);
     let sign = if forward { 1.0 } else { -1.0 };
     (0..=PREFETCH).map(move |step| {
         let f = (pos + sign * step as f32 * stride.max(1.0)).floor() as i64;
-        (if wraps { f.rem_euclid(n) } else { f.clamp(0, n - 1) }) as u32
+        // Before the loop's start, going forward, it is not looping yet;
+        // backwards, it rounds to the end.
+        (if wraps && (f >= start || !forward) {
+            start + (f - start).rem_euclid(n - start)
+        } else {
+            f.clamp(0, n - 1)
+        }) as u32
     })
 }
 
@@ -379,7 +391,9 @@ fn decode_ahead(
             // Looping playback wraps, so read ahead across the loop point too;
             // otherwise every loop starts on a miss.
             let wraps = state.loop_mode == LoopMode::Loop;
-            let n = i64::from(frame_count.max(1));
+            let loop_start = state.loop_start.min(frame_count.saturating_sub(1));
+            // The loop's length: what read-ahead wraps over.
+            let n = i64::from(frame_count.max(1)) - i64::from(loop_start);
             // Drop what the playhead has passed, or a clip longer than the
             // queue would evict the frames just fetched.
             let span = (PREFETCH as f32 * stride).ceil() as i64;
@@ -388,7 +402,7 @@ fn decode_ahead(
                 let ahead = if wraps { d.rem_euclid(n) } else { d };
                 (0..=span).contains(&ahead)
             });
-            let found = predicted_frames(pos, stride, sign > 0.0, wraps, frame_count)
+            let found = predicted_frames(pos, stride, sign > 0.0, wraps, frame_count, loop_start)
                 // Skip anything already decoded *or* already uploaded.
                 // `update()` takes a frame out of `decoded` to upload it, but
                 // the playhead has not moved on yet — without the cache check
@@ -612,6 +626,20 @@ impl HapPlayer {
         self.decode_counter.get()
     }
 
+    /// Set the frame [`LoopMode::Loop`] wraps back to: playback runs on to
+    /// the end, then continues from `frame`, not from the start; backwards,
+    /// it rounds from `frame` to the end. 0 (the default) loops the whole
+    /// clip. Read-ahead wraps the same way, so the loop point is never a miss.
+    ///
+    /// For a loop whose opening is shown another way, such as crossfaded
+    /// into its end.
+    pub fn set_loop_start(&mut self, frame: u32) {
+        let mut state = self.state.lock();
+        state.loop_start = frame.min(self.frame_count.saturating_sub(1));
+        drop(state);
+        self.wake.notify_one();
+    }
+
     /// Seek to specific frame
     pub fn seek_to_frame(&mut self, frame: u32) {
         let mut state = self.state.lock();
@@ -644,13 +672,21 @@ impl HapPlayer {
                         state.state = PlaybackState::Stopped;
                     }
                     LoopMode::Loop => {
-                        state.current_frame -= self.frame_count as f32;
+                        let start = state.loop_start.min(self.frame_count - 1) as f32;
+                        state.current_frame -= self.frame_count as f32 - start;
                     }
                     LoopMode::Palindrome => {
                         state.current_frame = self.frame_count as f32 - 1.0;
                         state.speed = -state.speed.abs();
                     }
                 }
+            } else if state.loop_mode == LoopMode::Loop
+                && state.current_frame < state.loop_start.min(self.frame_count - 1) as f32
+                && state.speed < 0.0
+            {
+                // Backwards past the loop's start: round to its end.
+                let start = state.loop_start.min(self.frame_count - 1) as f32;
+                state.current_frame += self.frame_count as f32 - start;
             } else if state.current_frame < 0.0 {
                 match state.loop_mode {
                     LoopMode::None => {
@@ -800,7 +836,7 @@ mod tests {
     #[test]
     fn read_ahead_follows_the_playhead_stride() {
         let frames = |pos, stride, fwd, wraps| {
-            predicted_frames(pos, stride, fwd, wraps, 10).collect::<Vec<_>>()
+            predicted_frames(pos, stride, fwd, wraps, 10, 0).collect::<Vec<_>>()
         };
         // A caller at the clip rate wants consecutive frames.
         assert_eq!(frames(0.0, 1.0, true, false), [0, 1, 2, 3]);
@@ -814,6 +850,11 @@ mod tests {
         // Reverse reads backwards, wrapping or clamping at frame 0.
         assert_eq!(frames(1.0, 1.0, false, true), [1, 0, 9, 8]);
         assert_eq!(frames(1.0, 1.0, false, false), [1, 0, 0, 0]);
+        // A loop from frame 4: wraps back to 4, not 0, and backwards from 4
+        // to the end.
+        let from = |pos, fwd| predicted_frames(pos, 1.0, fwd, true, 10, 4).collect::<Vec<_>>();
+        assert_eq!(from(8.0, true), [8, 9, 4, 5]);
+        assert_eq!(from(5.0, false), [5, 4, 9, 8]);
     }
 
     #[test]

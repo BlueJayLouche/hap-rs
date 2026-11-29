@@ -77,3 +77,44 @@ fn position_and_speed_follow_playback() {
     );
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_loop_wraps_to_its_start() {
+    let Some((device, queue)) = make_device() else {
+        eprintln!("no BC-capable adapter, skipping");
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("hap-loop-start-{}.mov", std::process::id()));
+    {
+        let mut writer =
+            QtHapWriter::create(&path, VideoConfig::new(16, 16, 100.0, HapFormat::Hap1)).unwrap();
+        let encoder = HapFrameEncoder::new(HapFormat::Hap1, 16, 16).unwrap();
+        for i in 0..10u8 {
+            writer
+                .write_frame(&encoder.encode(&vec![i * 20; 16 * 16 * 4]).unwrap())
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    let mut player = HapPlayer::open(&path, Arc::new(device), Arc::new(queue)).unwrap();
+    player.set_loop_mode(LoopMode::Loop);
+    player.set_loop_start(4);
+    player.seek_to_frame(4);
+    player.play();
+    // Past the end several times over: always between 4 and the end.
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(15));
+        player.update();
+        let p = player.position();
+        assert!((4.0..10.0).contains(&p), "looping forward: {p}");
+    }
+    // Backwards too: from 4 round to the end.
+    player.set_speed(-1.0);
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(15));
+        player.update();
+        let p = player.position();
+        assert!((4.0..10.0).contains(&p), "looping backwards: {p}");
+    }
+    let _ = std::fs::remove_file(path);
+}
