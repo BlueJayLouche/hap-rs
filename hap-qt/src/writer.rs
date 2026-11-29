@@ -130,6 +130,8 @@ pub struct QtHapWriter {
     mdat_data_start: u64,
     /// The sound track, if any, and its packets
     audio: Option<(AudioConfig, Vec<SampleInfo>)>,
+    /// QuickTime metadata to write: keys and UTF-8 values, in order
+    metadata: Vec<(String, String)>,
 }
 
 impl QtHapWriter {
@@ -178,7 +180,20 @@ impl QtHapWriter {
             finalized: false,
             mdat_data_start,
             audio: None,
+            metadata: Vec::new(),
         })
+    }
+
+    /// Set a QuickTime metadata item, written with the movie: a key in the
+    /// `mdta` namespace (reverse-DNS by convention, e.g.
+    /// `com.example.clip`) and a UTF-8 value, as AVFoundation reads them
+    /// (`AVMetadataKeySpace.quickTimeMetadata`). Setting a key again
+    /// replaces its value.
+    pub fn set_metadata(&mut self, key: &str, value: &str) {
+        match self.metadata.iter_mut().find(|(k, _)| k == key) {
+            Some((_, v)) => *v = value.to_string(),
+            None => self.metadata.push((key.to_string(), value.to_string())),
+        }
     }
 
     /// Create a new HAP video file with an AAC sound track beside it.
@@ -399,6 +414,11 @@ impl QtHapWriter {
         // And the sound's, if there is one
         if self.has_audio() {
             self.write_audio_trak(&mut moov_content)?;
+        }
+
+        // And the metadata, if any
+        if !self.metadata.is_empty() {
+            self.write_meta(&mut moov_content)?;
         }
 
         // Write moov atom header + content
@@ -926,6 +946,46 @@ fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
     d
 }
 
+/// The movie's metadata
+impl QtHapWriter {
+    /// Write the meta atom as AVFoundation writes it: an `mdta` handler, the
+    /// `keys`, and an `ilst` of UTF-8 `data`, one item per key (by its
+    /// 1-based place in `keys`)
+    fn write_meta(&self, writer: &mut dyn Write) -> io::Result<()> {
+        let mut meta = Vec::new();
+
+        let mut hdlr = Vec::new();
+        hdlr.write_u32::<BigEndian>(0)?; // version, flags
+        hdlr.write_u32::<BigEndian>(0)?; // predefined
+        hdlr.write_all(b"mdta")?;
+        hdlr.write_all(&[0; 12])?; // reserved
+        hdlr.write_all(&[0, 0])?; // name
+        atom(&mut meta, b"hdlr", &hdlr)?;
+
+        let mut keys = Vec::new();
+        keys.write_u32::<BigEndian>(0)?; // version, flags
+        keys.write_u32::<BigEndian>(self.metadata.len() as u32)?;
+        for (key, _) in &self.metadata {
+            atom(&mut keys, b"mdta", key.as_bytes())?;
+        }
+        atom(&mut meta, b"keys", &keys)?;
+
+        let mut ilst = Vec::new();
+        for (i, (_, value)) in self.metadata.iter().enumerate() {
+            let mut data = Vec::new();
+            data.write_u32::<BigEndian>(1)?; // type: UTF-8
+            data.write_u32::<BigEndian>(0)?; // locale
+            data.write_all(value.as_bytes())?;
+            let mut item = Vec::new();
+            atom(&mut item, b"data", &data)?;
+            atom(&mut ilst, &(i as u32 + 1).to_be_bytes(), &item)?;
+        }
+        atom(&mut meta, b"ilst", &ilst)?;
+
+        atom(writer, b"meta", &meta)
+    }
+}
+
 /// The sound track's atoms
 impl QtHapWriter {
     /// Whether there is a sound track with something in it
@@ -1203,6 +1263,38 @@ mod tests {
 
         let _ = std::fs::remove_file(&output_path);
         let _ = std::fs::remove_file(&plain);
+    }
+
+    #[test]
+    fn test_metadata_reads_back() {
+        let output_path = std::env::temp_dir().join("test_hap_writer_metadata.mov");
+        {
+            let config = VideoConfig::new(64, 64, 30.0, HapFormat::Hap1);
+            let mut writer = QtHapWriter::create(&output_path, config).unwrap();
+            writer.set_metadata("com.example.clip", r#"{"in":1.5,"out":9.25}"#);
+            writer.set_metadata("com.example.source", "film.mov");
+            writer.set_metadata("com.example.clip", r#"{"in":2.0,"out":9.25}"#);
+            writer.write_frame(&[0xAB; 8]).unwrap();
+            writer.finalize().unwrap();
+        }
+        let reader = crate::QtHapReader::open(&output_path).unwrap();
+        assert_eq!(
+            reader.metadata(),
+            &[
+                (
+                    "com.example.clip".to_string(),
+                    r#"{"in":2.0,"out":9.25}"#.to_string()
+                ),
+                ("com.example.source".to_string(), "film.mov".to_string()),
+            ]
+        );
+        assert_eq!(
+            reader.metadata_value("com.example.source"),
+            Some("film.mov")
+        );
+        assert_eq!(reader.metadata_value("com.example.none"), None);
+        assert_eq!(reader.frame_count(), 1);
+        let _ = std::fs::remove_file(&output_path);
     }
 
     #[test]

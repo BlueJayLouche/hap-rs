@@ -26,6 +26,7 @@ This workspace provides tools for encoding, decoding, and playing back HAP video
 - ✅ Snappy compression
 - ✅ CPU-based DXT compression via `texpresso`
 - ✅ An AAC sound track beside the video (`create_with_audio`)
+- ✅ QuickTime metadata (`set_metadata`, read back by `QtReader::metadata`)
 
 ### Decoding
 - ✅ Parse HAP frames from QuickTime .mov files
@@ -96,6 +97,19 @@ let mut writer = QtHapWriter::create_with_audio("output.mov", config, audio)?;
 // Interleaved with the frames, in time order
 writer.write_frame(&hap_frame)?;
 writer.write_audio(&aac_packet)?;
+```
+
+### Metadata
+
+Keys and UTF-8 values in QuickTime's metadata (the `mdta` namespace), as
+AVFoundation reads them (`AVMetadataKeySpace.quickTimeMetadata`) and FFmpeg
+shows them as tags. Reverse-DNS keys by convention.
+
+```rust
+writer.set_metadata("com.example.clip", r#"{"in":12.5,"out":20.1}"#);
+// …
+let reader = QtHapReader::open("output.mov")?;
+let clip = reader.metadata_value("com.example.clip");
 ```
 
 ### High-Level API
