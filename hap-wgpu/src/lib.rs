@@ -763,6 +763,22 @@ impl HapPlayer {
     pub fn is_playing(&self) -> bool {
         self.state.lock().state == PlaybackState::Playing
     }
+
+    /// Where playback is, in frames from the start (fractional), as the
+    /// last `update` left it.
+    ///
+    /// For following the video with something of its own, such as its
+    /// sound: seconds are `position() / fps()`.
+    pub fn position(&self) -> f32 {
+        self.state.lock().current_frame
+    }
+
+    /// The speed playback moves at now: negative while it plays backwards,
+    /// whether set so or on the way back of a [`LoopMode::Palindrome`] loop,
+    /// which turns it round at each end.
+    pub fn speed(&self) -> f32 {
+        self.state.lock().speed
+    }
 }
 
 impl Drop for HapPlayer {
